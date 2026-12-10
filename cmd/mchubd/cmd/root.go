@@ -106,14 +106,14 @@ to control these services and provide scripting capabilities in the web interfac
 }
 
 func newSearchClient() fts.Client {
-	meilisearchURL := os.Getenv("MEILISEARCH_URL")
+	meilisearchHost := os.Getenv("MEILISEARCH_HOST")
 	meilisearchKey := os.Getenv("MEILISEARCH_KEY")
 
-	if meilisearchURL == "" {
-		log.Fatalf("MEILISEARCH_URL must be set")
+	if meilisearchHost == "" {
+		log.Fatalf("MEILISEARCH_HOST must be set")
 	}
 
-	return fts.NewMeilisearchClient(meilisearchURL, meilisearchKey)
+	return fts.NewMeilisearchClient(meilisearchHost, meilisearchKey)
 }
 
 // Execute adds all child commands to the root command and sets flags appropriately.
