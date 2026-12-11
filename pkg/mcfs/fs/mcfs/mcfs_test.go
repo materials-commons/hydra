@@ -420,6 +420,139 @@ func TestStat(t *testing.T) {
 	require.Equal(t, int64(n), finfo.Size())
 }
 
+func TestStableFileInodes(t *testing.T) {
+	tc := newStableInodeTestCase(t)
+	require.NotNil(t, tc)
+
+	tests := []struct {
+		name    string
+		content string
+	}{
+		{name: "empty.txt"},
+		{name: "populated.txt", content: "stable inode contents"},
+	}
+
+	seenInodes := make(map[uint64]string)
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			path := tc.makeTransferRequestPath(test.name)
+			fh, err := os.Create(path)
+			require.NoError(t, err)
+
+			createdInfo, err := fh.Stat()
+			require.NoError(t, err)
+			createdInode := inodeFromFileInfo(t, createdInfo)
+			if test.content != "" {
+				n, err := io.WriteString(fh, test.content)
+				require.NoError(t, err)
+				require.Equal(t, len(test.content), n)
+			}
+			require.NoError(t, fh.Close())
+
+			file, err := tc.stors.FileStor.GetFileByPath(tc.proj.ID, "/"+test.name)
+			require.NoError(t, err)
+			require.Positive(t, file.ID)
+			require.NotContains(t, seenInodes, createdInode)
+			seenInodes[createdInode] = test.name
+
+			statInfo, err := os.Stat(path)
+			require.NoError(t, err)
+			require.Equal(t, createdInode, inodeFromFileInfo(t, statInfo))
+
+			for i := 0; i < 3; i++ {
+				reopened, err := os.Open(path)
+				require.NoError(t, err)
+				reopenedInfo, err := reopened.Stat()
+				require.NoError(t, err)
+				require.Equal(t, createdInode, inodeFromFileInfo(t, reopenedInfo))
+				require.NoError(t, reopened.Close())
+			}
+		})
+	}
+}
+
+func TestStableDirectoryInodes(t *testing.T) {
+	tc := newStableInodeTestCase(t)
+	require.NotNil(t, tc)
+
+	rootPath := tc.makeTransferRequestPath("")
+	for _, name := range []string{"first", "second", filepath.Join("first", "nested")} {
+		err := os.Mkdir(filepath.Join(tc.makeTransferRequestPath(""), name), 0755)
+		require.NoError(t, err)
+	}
+
+	seenInodes := make(map[uint64]string)
+	for _, entry := range []struct {
+		name        string
+		projectPath string
+	}{
+		{name: "first", projectPath: "/first"},
+		{name: "second", projectPath: "/second"},
+		{name: "nested", projectPath: "/first/nested"},
+	} {
+		entry := entry
+		t.Run(entry.name, func(t *testing.T) {
+			file, err := tc.stors.FileStor.GetFileByPath(tc.proj.ID, entry.projectPath)
+			require.NoError(t, err)
+			require.Positive(t, file.ID)
+
+			path := filepath.Join(rootPath, entry.projectPath)
+			inode := assertStableDirectoryInode(t, path, 0)
+			require.NotContains(t, seenInodes, inode, "%s inode collides with %s", entry.name, seenInodes[inode])
+			seenInodes[inode] = entry.name
+		})
+	}
+
+	t.Run("transfer root", func(t *testing.T) {
+		rootInode := assertStableDirectoryInode(t, rootPath, 0)
+		require.NotContains(t, seenInodes, rootInode, "transfer root inode collides with %s", seenInodes[rootInode])
+	})
+}
+
+func newStableInodeTestCase(t *testing.T) *fsTestCase {
+	t.Helper()
+	testDir := t.TempDir()
+	return newTestCase(t, &fsTestOptions{
+		mcfsDir: filepath.Join(testDir, "mcfs"),
+		mntDir:  filepath.Join(testDir, "mnt"),
+	})
+}
+
+func inodeFromFileInfo(t *testing.T, info os.FileInfo) uint64 {
+	t.Helper()
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	require.True(t, ok, "FileInfo.Sys() did not return *syscall.Stat_t")
+	require.NotZero(t, stat.Ino)
+	return stat.Ino
+}
+
+func assertStableDirectoryInode(t *testing.T, path string, expected uint64) uint64 {
+	t.Helper()
+	var inode uint64
+	for i := 0; i < 3; i++ {
+		info, err := os.Stat(path)
+		require.NoError(t, err)
+		currentInode := inodeFromFileInfo(t, info)
+		if i == 0 {
+			inode = currentInode
+			if expected != 0 {
+				require.Equal(t, expected, inode)
+			}
+		} else {
+			require.Equal(t, inode, currentInode)
+		}
+
+		dir, err := os.Open(path)
+		require.NoError(t, err)
+		require.NoError(t, dir.Close())
+
+		info, err = os.Stat(path)
+		require.NoError(t, err)
+		require.Equal(t, inode, inodeFromFileInfo(t, info))
+	}
+	return inode
+}
+
 func TestParallelReadWrite(t *testing.T) {
 	var lines = [3]string{"abc", "def", "ghi"}
 	expected := "abcdefghi"
@@ -544,6 +677,14 @@ func TestParallelMkdirDifferentUser(t *testing.T) {
 		go fnUser2()
 	}
 	wg.Wait()
+
+	dirToCreateUser1 := tc.makeTransferRequestPath("dir1")
+	dirToCreateUser2 := filepath.Join(tc.mntDir, transferRequest.UUID, "dir1")
+	infoUser1, err := os.Stat(dirToCreateUser1)
+	require.NoError(t, err)
+	infoUser2, err := os.Stat(dirToCreateUser2)
+	require.NoError(t, err)
+	require.NotEqual(t, inodeFromFileInfo(t, infoUser1), inodeFromFileInfo(t, infoUser2))
 
 	var count int64
 	err = tc.db.Model(&mcmodel.File{}).Where("name", "dir1").Count(&count).Error

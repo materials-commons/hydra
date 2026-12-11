@@ -2,7 +2,6 @@ package mcfs
 
 import (
 	"context"
-	"hash/fnv"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -25,6 +24,7 @@ type RootData struct {
 	uid           uint32
 	gid           uint32
 	newFileHandle NewFileHandleFN
+	inodes        *inodeAllocator
 	mu            sync.Mutex
 }
 
@@ -47,6 +47,7 @@ func CreateFS(fsRoot string, mcfsapi MCFSApi, fn NewFileHandleFN) (*Node, error)
 		gid:           uint32(gid32),
 		mcfsapi:       mcfsapi,
 		newFileHandle: fn,
+		inodes:        newInodeAllocator(nil),
 	}
 
 	n := &Node{RootData: rootData}
@@ -77,10 +78,15 @@ func (n *Node) Readdir(_ context.Context) (ds fs.DirStream, errno syscall.Errno)
 
 	filesList := make([]fuse.DirEntry, 0, len(files))
 	for _, f := range files {
+		inode, err := n.RootData.inodes.inodeForPath(filepath.Join(dirPath, f.Name))
+		if err != nil {
+			return nil, syscall.ENOSPC
+		}
+
 		entry := fuse.DirEntry{
 			Mode: n.getMode(&f),
 			Name: f.Name,
-			Ino:  n.inodeHash(dirPath, &f),
+			Ino:  inode,
 		}
 
 		filesList = append(filesList, entry)
@@ -168,13 +174,17 @@ func (n *Node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (ino
 		// Root dir, send back a default entry
 		node := n.newNode()
 		mode := 0755 | uint32(syscall.S_IFDIR)
-		return n.NewInode(ctx, node, fs.StableAttr{Mode: mode}), fs.OK
+		return n.NewInode(ctx, node, fs.StableAttr{Mode: mode, Ino: rootInodeID}), fs.OK
 	}
 
 	f, err := n.RootData.mcfsapi.Lookup(path)
 	if err != nil {
 		clog.Global().Debugf("Lookup failed %s: %s\n", path, err)
 		return nil, syscall.ENOENT
+	}
+	inodeID, err := n.RootData.inodes.inodeForPath(path)
+	if err != nil {
+		return nil, syscall.ENOSPC
 	}
 
 	out.Uid = n.RootData.uid
@@ -187,7 +197,7 @@ func (n *Node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (ino
 	out.SetTimes(&now, &f.UpdatedAt, &now)
 
 	node := n.newNode()
-	return n.NewInode(ctx, node, fs.StableAttr{Mode: n.getMode(f)}), fs.OK
+	return n.NewInode(ctx, node, fs.StableAttr{Mode: n.getMode(f), Ino: inodeID}), fs.OK
 }
 
 // Mkdir will create a new directory. If an attempt is made to create an existing directory then it will return
@@ -211,6 +221,10 @@ func (n *Node) Mkdir(ctx context.Context, name string, _ uint32, out *fuse.Entry
 	if err != nil {
 		return nil, syscall.EINVAL
 	}
+	inodeID, err := n.RootData.inodes.inodeForPath(path)
+	if err != nil {
+		return nil, syscall.ENOSPC
+	}
 
 	out.Uid = n.RootData.uid
 	out.Gid = n.RootData.gid
@@ -219,7 +233,7 @@ func (n *Node) Mkdir(ctx context.Context, name string, _ uint32, out *fuse.Entry
 	out.SetTimes(&now, &now, &now)
 
 	node := n.newNode()
-	return n.NewInode(ctx, node, fs.StableAttr{Mode: n.getMode(dir)}), fs.OK
+	return n.NewInode(ctx, node, fs.StableAttr{Mode: n.getMode(dir), Ino: inodeID}), fs.OK
 }
 
 func (n *Node) Rmdir(_ context.Context, name string) syscall.Errno {
@@ -246,6 +260,10 @@ func (n *Node) Create(ctx context.Context, name string, flags uint32, mode uint3
 		clog.Global().Errorf("Node.Create - failed creating new file %s: %s\n", fpath, err)
 		return nil, nil, 0, syscall.EIO
 	}
+	inodeID, err := n.RootData.inodes.inodeForPath(fpath)
+	if err != nil {
+		return nil, nil, 0, syscall.ENOSPC
+	}
 
 	flags = flags &^ syscall.O_APPEND
 	fd, err := syscall.Open(f.ToUnderlyingFilePath(n.RootData.mcfsRoot), int(flags)|os.O_CREATE, mode)
@@ -264,7 +282,7 @@ func (n *Node) Create(ctx context.Context, name string, flags uint32, mode uint3
 	node := n.newNode()
 	out.FromStat(&statInfo)
 	fhandle := n.RootData.newFileHandle(fd, int(flags), fpath, f)
-	stableAttr := fs.StableAttr{Mode: n.getMode(f)}
+	stableAttr := fs.StableAttr{Mode: n.getMode(f), Ino: inodeID}
 	return n.NewInode(ctx, node, stableAttr), fhandle, 0, fs.OK
 }
 
@@ -388,16 +406,4 @@ func (n *Node) getMode(entry *mcmodel.File) uint32 {
 	}
 
 	return 0644 | uint32(syscall.S_IFREG)
-}
-
-// inodeHash creates a new inode id from the file path.
-func (n *Node) inodeHash(dirPath string, entry *mcmodel.File) uint64 {
-	if entry == nil {
-		return 1
-	}
-
-	h := fnv.New64a()
-	p := filepath.Join(dirPath, entry.FullPath())
-	_, _ = h.Write([]byte(p))
-	return h.Sum64()
 }
