@@ -68,12 +68,6 @@ func Run(c context.Context, args []string, config config.Configer) error {
 		globusClient: globusClient,
 	})
 
-	go func() {
-		if err := e.Start("localhost:1350"); err != nil {
-			log.Fatalf("Unable to start web server: %s", err)
-		}
-	}()
-
 	fuseServer, err := createFS(FSDependencies{
 		stors:     stors,
 		fsState:   fsState,
@@ -84,6 +78,12 @@ func Run(c context.Context, args []string, config config.Configer) error {
 	if err != nil {
 		return err
 	}
+
+	go func() {
+		if err := e.Start("localhost:1350"); err != nil {
+			log.Fatalf("Unable to start web server: %s", err)
+		}
+	}()
 
 	go fuseServer.Serve()
 	if err := fuseServer.WaitMount(); err != nil {

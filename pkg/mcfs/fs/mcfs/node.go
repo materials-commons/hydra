@@ -60,6 +60,11 @@ func (n *Node) newNode() *Node {
 	}
 }
 
+// RemoveTransferInodes releases the inode mappings associated with a closed transfer.
+func (n *Node) RemoveTransferInodes(transferUUID string) {
+	n.RootData.inodes.removeTransfer(transferUUID)
+}
+
 // Readdir reads the corresponding directory and returns its files
 func (n *Node) Readdir(_ context.Context) (ds fs.DirStream, errno syscall.Errno) {
 	defer func() {

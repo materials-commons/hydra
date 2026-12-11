@@ -36,6 +36,7 @@ func createFS(deps FSDependencies) (*fuse.Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("unable to create filesystem: %w", err)
 	}
+	deps.fsState.RegisterTransferRequestCleanup(createdFS.RemoveTransferInodes)
 
 	rawfs := fs.NewNodeFS(createdFS, &fs.Options{})
 	fuseServer, err := fuse.NewServer(rawfs, deps.mountPath, &fuse.MountOptions{Name: "mcfs"})

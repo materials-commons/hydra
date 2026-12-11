@@ -31,6 +31,9 @@ func newInodeAllocator(hashPath func(string) uint64) *inodeAllocator {
 	}
 }
 
+// inodeForPath creates a unique uint64 inode ID for a given path. It hashes the path
+// and then ensures it's unique by looking it up in a hashmap. If the id isn't unique
+// then it is incremented until a unique id is found.
 func (a *inodeAllocator) inodeForPath(fullPath string) (uint64, error) {
 	canonicalPath := canonicalInodePath(fullPath)
 	if canonicalPath == "/" {
@@ -65,6 +68,26 @@ func (a *inodeAllocator) inodeForPath(fullPath string) (uint64, error) {
 		}
 		if candidate == firstCandidate {
 			return 0, errInodeSpaceExhausted
+		}
+	}
+}
+
+func (a *inodeAllocator) removeTransfer(transferUUID string) {
+	transferPath := canonicalInodePath("/" + transferUUID)
+	if transferPath == "/" {
+		return
+	}
+	transferPathPrefix := transferPath + "/"
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	for fullPath, inode := range a.pathToInode {
+		if fullPath == transferPath || strings.HasPrefix(fullPath, transferPathPrefix) {
+			delete(a.pathToInode, fullPath)
+			if a.inodeToPath[inode] == fullPath {
+				delete(a.inodeToPath, inode)
+			}
 		}
 	}
 }
